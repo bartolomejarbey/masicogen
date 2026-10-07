@@ -101,6 +101,10 @@ export async function StudioShell({
               </Link>
             );
           })}
+          <a className="nav-item" href="https://www.masi-co-food.cz/generatormenu" target="_blank" rel="noopener noreferrer">
+            <CalendarDays size={18} aria-hidden="true" />
+            Generátor denního menu ↗
+          </a>
         </nav>
         <div className="sidebar-admin">
           {showAdminNav ? (

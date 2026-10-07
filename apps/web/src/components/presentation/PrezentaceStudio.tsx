@@ -737,6 +737,9 @@ export function PrezentaceStudio({
           </p>
         </div>
         <div className="manual-head-actions">
+          <a className="button" href="https://www.masi-co-food.cz/generatormenu" target="_blank" rel="noopener noreferrer">
+            Generátor denního menu ↗
+          </a>
           <button className="button" onClick={startNew} type="button">
             <FilePlus2 aria-hidden="true" size={19} />
             Nová
