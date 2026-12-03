@@ -87,6 +87,8 @@ export async function generateDeckMp4(options: {
     const canvas = await toCanvas(slides[index]!.node, {
       // Signed photo URLs must reach storage with their original query string.
       cacheBust: false,
+      // A cached preview image can lack the CORS headers required by fetch.
+      fetchRequestInit: { cache: "no-store" },
       pixelRatio: 1,
       width: WIDTH,
       height: HEIGHT,
