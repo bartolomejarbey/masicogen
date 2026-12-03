@@ -85,7 +85,8 @@ export async function generateDeckMp4(options: {
   for (let index = 0; index < slides.length; index += 1) {
     options.onProgress?.({ phase: "capture", done: index, total: slides.length });
     const canvas = await toCanvas(slides[index]!.node, {
-      cacheBust: true,
+      // Signed photo URLs must reach storage with their original query string.
+      cacheBust: false,
       pixelRatio: 1,
       width: WIDTH,
       height: HEIGHT,
