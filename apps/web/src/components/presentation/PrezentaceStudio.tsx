@@ -111,6 +111,12 @@ export function PrezentaceStudio({
   const [improvingFieldId, setImprovingFieldId] = useState<string | null>(null);
   const [loopSeconds, setLoopSeconds] = useState(300);
   const [mp4Busy, setMp4Busy] = useState(false);
+  const [finishedMp4, setFinishedMp4] = useState<{
+    url: string; name: string; source: ManualPresentationDocument; seconds: number;
+  } | null>(null);
+  useEffect(() => {
+    if (finishedMp4) return () => URL.revokeObjectURL(finishedMp4.url);
+  }, [finishedMp4]);
   const [mp4Progress, setMp4Progress] = useState<string | null>(null);
   const attemptedAssetIds = useRef(new Set<string>());
 
@@ -564,13 +570,13 @@ export function PrezentaceStudio({
       const anchor = globalThis.document.createElement("a");
       anchor.href = url;
       anchor.download = `${safeFileName(document.name)}-${formatLoopLabel(loopSeconds)}.mp4`;
+      setFinishedMp4({ url, name: anchor.download, source: document, seconds: loopSeconds });
       globalThis.document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
       setMessage({
         tone: "ok",
-        text: "MP4 smyčka je stažená do vašeho PC. Nahrajte ji do TV (USB / přehrávač). Nic se neposílá nikam jinam."
+        text: "MP4 je připravené. Pokud se stahování nespustilo, klikněte na Stáhnout hotové MP4."
       });
     } catch (error) {
       setMessage({
@@ -773,6 +779,11 @@ export function PrezentaceStudio({
               ))}
             </select>
           </label>
+          {finishedMp4 && finishedMp4.source === document && finishedMp4.seconds === loopSeconds ? (
+            <a className="button primary" href={finishedMp4.url} download={finishedMp4.name}>
+              <Download aria-hidden="true" size={19} /> Stáhnout hotové MP4
+            </a>
+          ) : (
           <button
             className="button primary"
             disabled={mp4Busy}
@@ -787,6 +798,7 @@ export function PrezentaceStudio({
             )}
             {mp4Busy ? mp4Progress ?? "Generuji…" : "Stáhnout MP4"}
           </button>
+          )}
           <button className="button" disabled={saveDisabled} onClick={() => void saveLongTerm()} type="button">
             {saving ? (
               <Loader2 aria-hidden="true" className="spin" size={19} />
