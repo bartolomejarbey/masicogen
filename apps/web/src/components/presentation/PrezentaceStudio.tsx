@@ -488,7 +488,10 @@ export function PrezentaceStudio({
 
       for (let index = 0; index < nodes.length; index += 1) {
         const image = await toPng(nodes[index]!, {
-          cacheBust: true,
+          // Signed photo URLs must reach storage with their original query string.
+          cacheBust: false,
+          // A cached preview image can lack the CORS headers required by fetch.
+          fetchRequestInit: { cache: "no-store" },
           pixelRatio: 1,
           width: 1920,
           height: 1080
