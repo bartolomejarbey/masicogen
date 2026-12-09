@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import {
   MANUAL_PRESENTATION_MAX_SLIDES,
   buildManualPresentationRenderModel,
@@ -14,6 +14,7 @@ import {
   manualPresentationLayouts,
   manualSlideGroupItems,
   padManualSlideItems,
+  slideShowsPhotos,
   type ManualPresentationDocument,
   type ManualPresentationItem,
   type ManualPresentationLayoutId,
@@ -101,6 +102,8 @@ export function PrezentaceStudio({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportSnapshot, setExportSnapshot] = useState<ReturnType<typeof buildManualPresentationRenderModel> | null>(null);
+  const exportInProgress = useRef(false);
   const [message, setMessage] = useState<StudioMessage>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewSlideId, setPreviewSlideId] = useState(activeSlideId);
@@ -128,6 +131,8 @@ export function PrezentaceStudio({
     () => buildManualPresentationRenderModel(previewDocument, { assetUrls }),
     [assetUrls, previewDocument]
   );
+
+  const exportModel = exportSnapshot ?? renderModel;
 
   // V režimu rozvržení kreslíme přesně editovaný manifest (bez no-photo
   // transformace), aby drag overlay seděl 1:1 na náhled.
@@ -172,11 +177,7 @@ export function PrezentaceStudio({
     void Promise.all(
       missing.map(async (assetId) => {
         try {
-          const response = await fetch(`/api/dish-photos?assetId=${encodeURIComponent(assetId)}`);
-          const body = (await response.json().catch(() => null)) as
-            | { photos?: Array<{ signedUrl?: string | null }> }
-            | null;
-          return [assetId, body?.photos?.[0]?.signedUrl ?? null] as const;
+          return [assetId, await loadPhotoUrl(assetId)] as const;
         } catch {
           attemptedAssetIds.current.delete(assetId);
           return [assetId, null] as const;
@@ -472,17 +473,49 @@ export function PrezentaceStudio({
     }
   }
 
+  async function prepareExportSlides() {
+    const visibleSlides = previewDocument.slides.filter(slideShowsPhotos);
+    const photoIds = collectAssetIds({
+      ...previewDocument,
+      slides: visibleSlides.map((slide) => ({
+        ...slide,
+        items: slide.items.filter((item) => !isBlankManualItem(item))
+      }))
+    });
+    const assetEntries = await Promise.all(photoIds.map(async (assetId) => {
+      const url = await loadPhotoUrl(assetId).catch(() => null);
+      if (!url) throw new Error("Některou fotku se nepodařilo načíst. Zkuste export znovu.");
+      return [assetId, url] as const;
+    }));
+    const snapshot = buildManualPresentationRenderModel(previewDocument, {
+      assetUrls: Object.fromEntries(assetEntries)
+    });
+    flushSync(() => setExportSnapshot(snapshot));
+
+    const nodes = Array.from(
+      globalThis.document.querySelectorAll<HTMLElement>("[data-manual-export-slide]")
+    );
+    if (nodes.length !== snapshot.deck.slides.length || nodes.length === 0) {
+      throw new Error("Náhled slidů není připravený. Zkuste to prosím znovu.");
+    }
+    await Promise.all([
+      documentFontsReady(),
+      ...nodes.flatMap((node) =>
+        Array.from(node.querySelectorAll("img"), (image) => image.decode().catch(() => {
+          throw new Error("Některou fotku se nepodařilo načíst. Zkuste export znovu.");
+        }))
+      )
+    ]);
+    return { nodes, deck: snapshot.deck };
+  }
+
   async function exportPdf() {
+    if (exportInProgress.current) return;
+    exportInProgress.current = true;
     setExporting(true);
     setMessage(null);
     try {
-      await documentFontsReady();
-      const nodes = Array.from(
-        globalThis.document.querySelectorAll<HTMLElement>("[data-manual-export-slide]")
-      );
-      if (nodes.length !== renderModel.deck.slides.length) {
-        throw new Error("Exportní náhled není připravený.");
-      }
+      const { nodes } = await prepareExportSlides();
       const [{ toPng }, { jsPDF }] = await Promise.all([import("html-to-image"), import("jspdf")]);
       const pdf = new jsPDF({
         orientation: "landscape",
@@ -517,6 +550,8 @@ export function PrezentaceStudio({
         text: error instanceof Error ? error.message : "PDF export selhal."
       });
     } finally {
+      setExportSnapshot(null);
+      exportInProgress.current = false;
       setExporting(false);
     }
   }
@@ -526,10 +561,11 @@ export function PrezentaceStudio({
    * žádný server ani TV hardware. Obsluha soubor nahraje do TV.
    */
   async function generateAndDownloadMp4() {
-    if (mp4Busy) return;
+    if (exportInProgress.current) return;
+    exportInProgress.current = true;
     setMp4Busy(true);
     setMessage(null);
-    setMp4Progress("Připravuji…");
+    setMp4Progress("Načítám fotky…");
     try {
       const [{ generateDeckMp4, webCodecsMp4Supported }] = await Promise.all([
         import("@/lib/client-mp4")
@@ -539,15 +575,9 @@ export function PrezentaceStudio({
           "Tento prohlížeč neumí generovat MP4 (WebCodecs). Zkuste Chrome nebo novější Safari."
         );
       }
-      await documentFontsReady();
-      const nodes = Array.from(
-        globalThis.document.querySelectorAll<HTMLElement>("[data-manual-export-slide]")
-      );
-      if (nodes.length !== renderModel.deck.slides.length || nodes.length === 0) {
-        throw new Error("Náhled slidů není připravený. Zkuste to prosím znovu.");
-      }
-      const fps = renderModel.deck.fps || 30;
-      const slides = renderModel.deck.slides.map((slide, index) => ({
+      const { nodes, deck } = await prepareExportSlides();
+      const fps = deck.fps || 30;
+      const slides = deck.slides.map((slide, index) => ({
         node: nodes[index]!,
         durationSeconds: Math.max(1, Math.round(slide.durationFrames / fps))
       }));
@@ -584,6 +614,8 @@ export function PrezentaceStudio({
         text: error instanceof Error ? error.message : "Generování MP4 selhalo."
       });
     } finally {
+      setExportSnapshot(null);
+      exportInProgress.current = false;
       setMp4Busy(false);
       setMp4Progress(null);
     }
@@ -757,7 +789,7 @@ export function PrezentaceStudio({
             <Eye aria-hidden="true" size={19} />
             Celý náhled
           </button>
-          <button className="button" disabled={exporting} onClick={() => void exportPdf()} type="button">
+          <button className="button" disabled={exporting || mp4Busy} onClick={() => void exportPdf()} type="button">
             {exporting ? (
               <Loader2 aria-hidden="true" className="spin" size={19} />
             ) : (
@@ -786,7 +818,7 @@ export function PrezentaceStudio({
           ) : (
           <button
             className="button primary"
-            disabled={mp4Busy}
+            disabled={mp4Busy || exporting}
             onClick={() => void generateAndDownloadMp4()}
             title="Vygeneruje MP4 smyčku v prohlížeči a stáhne ji do PC. Nahrajete ji do TV."
             type="button"
@@ -1085,9 +1117,9 @@ export function PrezentaceStudio({
       </div>
 
       <div aria-hidden="true" className="manual-export-root">
-        {renderModel.deck.slides.map((slide) => (
+        {exportModel.deck.slides.map((slide) => (
           <div data-manual-export-slide key={slide.id}>
-            <TvComposition activeSlideId={slide.id} deck={renderModel.deck} menu={renderModel.menu} />
+            <TvComposition activeSlideId={slide.id} deck={exportModel.deck} menu={exportModel.menu} />
           </div>
         ))}
       </div>
@@ -1262,6 +1294,16 @@ function collectAssetIds(document: ManualPresentationDocument) {
       )
     )
   ];
+}
+
+async function loadPhotoUrl(assetId: string): Promise<string | null> {
+  const response = await fetch(`/api/dish-photos?assetId=${encodeURIComponent(assetId)}`, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(20_000)
+  });
+  if (!response.ok) return null;
+  const body = await response.json() as { photos?: Array<{ signedUrl?: string | null }> };
+  return body?.photos?.[0]?.signedUrl ?? null;
 }
 
 async function documentFontsReady() {
