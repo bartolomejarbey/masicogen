@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import {
   MANUAL_PRESENTATION_MAX_SLIDES,
   buildManualPresentationRenderModel,
@@ -14,6 +14,7 @@ import {
   manualPresentationLayouts,
   manualSlideGroupItems,
   padManualSlideItems,
+  slideShowsPhotos,
   type ManualPresentationDocument,
   type ManualPresentationItem,
   type ManualPresentationLayoutId,
@@ -101,6 +102,8 @@ export function PrezentaceStudio({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportSnapshot, setExportSnapshot] = useState<ReturnType<typeof buildManualPresentationRenderModel> | null>(null);
+  const exportInProgress = useRef(false);
   const [message, setMessage] = useState<StudioMessage>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewSlideId, setPreviewSlideId] = useState(activeSlideId);
@@ -111,6 +114,12 @@ export function PrezentaceStudio({
   const [improvingFieldId, setImprovingFieldId] = useState<string | null>(null);
   const [loopSeconds, setLoopSeconds] = useState(300);
   const [mp4Busy, setMp4Busy] = useState(false);
+  const [finishedMp4, setFinishedMp4] = useState<{
+    url: string; name: string; source: ManualPresentationDocument; seconds: number;
+  } | null>(null);
+  useEffect(() => {
+    if (finishedMp4) return () => URL.revokeObjectURL(finishedMp4.url);
+  }, [finishedMp4]);
   const [mp4Progress, setMp4Progress] = useState<string | null>(null);
   const attemptedAssetIds = useRef(new Set<string>());
 
@@ -122,6 +131,8 @@ export function PrezentaceStudio({
     () => buildManualPresentationRenderModel(previewDocument, { assetUrls }),
     [assetUrls, previewDocument]
   );
+
+  const exportModel = exportSnapshot ?? renderModel;
 
   // V režimu rozvržení kreslíme přesně editovaný manifest (bez no-photo
   // transformace), aby drag overlay seděl 1:1 na náhled.
@@ -166,11 +177,7 @@ export function PrezentaceStudio({
     void Promise.all(
       missing.map(async (assetId) => {
         try {
-          const response = await fetch(`/api/dish-photos?assetId=${encodeURIComponent(assetId)}`);
-          const body = (await response.json().catch(() => null)) as
-            | { photos?: Array<{ signedUrl?: string | null }> }
-            | null;
-          return [assetId, body?.photos?.[0]?.signedUrl ?? null] as const;
+          return [assetId, await loadPhotoUrl(assetId)] as const;
         } catch {
           attemptedAssetIds.current.delete(assetId);
           return [assetId, null] as const;
@@ -466,17 +473,49 @@ export function PrezentaceStudio({
     }
   }
 
+  async function prepareExportSlides() {
+    const visibleSlides = previewDocument.slides.filter(slideShowsPhotos);
+    const photoIds = collectAssetIds({
+      ...previewDocument,
+      slides: visibleSlides.map((slide) => ({
+        ...slide,
+        items: slide.items.filter((item) => !isBlankManualItem(item))
+      }))
+    });
+    const assetEntries = await Promise.all(photoIds.map(async (assetId) => {
+      const url = await loadPhotoUrl(assetId).catch(() => null);
+      if (!url) throw new Error("Některou fotku se nepodařilo načíst. Zkuste export znovu.");
+      return [assetId, url] as const;
+    }));
+    const snapshot = buildManualPresentationRenderModel(previewDocument, {
+      assetUrls: Object.fromEntries(assetEntries)
+    });
+    flushSync(() => setExportSnapshot(snapshot));
+
+    const nodes = Array.from(
+      globalThis.document.querySelectorAll<HTMLElement>("[data-manual-export-slide]")
+    );
+    if (nodes.length !== snapshot.deck.slides.length || nodes.length === 0) {
+      throw new Error("Náhled slidů není připravený. Zkuste to prosím znovu.");
+    }
+    await Promise.all([
+      documentFontsReady(),
+      ...nodes.flatMap((node) =>
+        Array.from(node.querySelectorAll("img"), (image) => image.decode().catch(() => {
+          throw new Error("Některou fotku se nepodařilo načíst. Zkuste export znovu.");
+        }))
+      )
+    ]);
+    return { nodes, deck: snapshot.deck };
+  }
+
   async function exportPdf() {
+    if (exportInProgress.current) return;
+    exportInProgress.current = true;
     setExporting(true);
     setMessage(null);
     try {
-      await documentFontsReady();
-      const nodes = Array.from(
-        globalThis.document.querySelectorAll<HTMLElement>("[data-manual-export-slide]")
-      );
-      if (nodes.length !== renderModel.deck.slides.length) {
-        throw new Error("Exportní náhled není připravený.");
-      }
+      const { nodes } = await prepareExportSlides();
       const [{ toPng }, { jsPDF }] = await Promise.all([import("html-to-image"), import("jspdf")]);
       const pdf = new jsPDF({
         orientation: "landscape",
@@ -488,7 +527,10 @@ export function PrezentaceStudio({
 
       for (let index = 0; index < nodes.length; index += 1) {
         const image = await toPng(nodes[index]!, {
-          cacheBust: true,
+          // Signed photo URLs must reach storage with their original query string.
+          cacheBust: false,
+          // A cached preview image can lack the CORS headers required by fetch.
+          fetchRequestInit: { cache: "no-store" },
           pixelRatio: 1,
           width: 1920,
           height: 1080
@@ -508,6 +550,8 @@ export function PrezentaceStudio({
         text: error instanceof Error ? error.message : "PDF export selhal."
       });
     } finally {
+      setExportSnapshot(null);
+      exportInProgress.current = false;
       setExporting(false);
     }
   }
@@ -517,10 +561,11 @@ export function PrezentaceStudio({
    * žádný server ani TV hardware. Obsluha soubor nahraje do TV.
    */
   async function generateAndDownloadMp4() {
-    if (mp4Busy) return;
+    if (exportInProgress.current) return;
+    exportInProgress.current = true;
     setMp4Busy(true);
     setMessage(null);
-    setMp4Progress("Připravuji…");
+    setMp4Progress("Načítám fotky…");
     try {
       const [{ generateDeckMp4, webCodecsMp4Supported }] = await Promise.all([
         import("@/lib/client-mp4")
@@ -530,15 +575,9 @@ export function PrezentaceStudio({
           "Tento prohlížeč neumí generovat MP4 (WebCodecs). Zkuste Chrome nebo novější Safari."
         );
       }
-      await documentFontsReady();
-      const nodes = Array.from(
-        globalThis.document.querySelectorAll<HTMLElement>("[data-manual-export-slide]")
-      );
-      if (nodes.length !== renderModel.deck.slides.length || nodes.length === 0) {
-        throw new Error("Náhled slidů není připravený. Zkuste to prosím znovu.");
-      }
-      const fps = renderModel.deck.fps || 30;
-      const slides = renderModel.deck.slides.map((slide, index) => ({
+      const { nodes, deck } = await prepareExportSlides();
+      const fps = deck.fps || 30;
+      const slides = deck.slides.map((slide, index) => ({
         node: nodes[index]!,
         durationSeconds: Math.max(1, Math.round(slide.durationFrames / fps))
       }));
@@ -561,13 +600,13 @@ export function PrezentaceStudio({
       const anchor = globalThis.document.createElement("a");
       anchor.href = url;
       anchor.download = `${safeFileName(document.name)}-${formatLoopLabel(loopSeconds)}.mp4`;
+      setFinishedMp4({ url, name: anchor.download, source: document, seconds: loopSeconds });
       globalThis.document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
       setMessage({
         tone: "ok",
-        text: "MP4 smyčka je stažená do vašeho PC. Nahrajte ji do TV (USB / přehrávač). Nic se neposílá nikam jinam."
+        text: "MP4 je připravené. Pokud se stahování nespustilo, klikněte na Stáhnout hotové MP4."
       });
     } catch (error) {
       setMessage({
@@ -575,6 +614,8 @@ export function PrezentaceStudio({
         text: error instanceof Error ? error.message : "Generování MP4 selhalo."
       });
     } finally {
+      setExportSnapshot(null);
+      exportInProgress.current = false;
       setMp4Busy(false);
       setMp4Progress(null);
     }
@@ -748,7 +789,7 @@ export function PrezentaceStudio({
             <Eye aria-hidden="true" size={19} />
             Celý náhled
           </button>
-          <button className="button" disabled={exporting} onClick={() => void exportPdf()} type="button">
+          <button className="button" disabled={exporting || mp4Busy} onClick={() => void exportPdf()} type="button">
             {exporting ? (
               <Loader2 aria-hidden="true" className="spin" size={19} />
             ) : (
@@ -770,9 +811,14 @@ export function PrezentaceStudio({
               ))}
             </select>
           </label>
+          {finishedMp4 && finishedMp4.source === document && finishedMp4.seconds === loopSeconds ? (
+            <a className="button primary" href={finishedMp4.url} download={finishedMp4.name}>
+              <Download aria-hidden="true" size={19} /> Stáhnout hotové MP4
+            </a>
+          ) : (
           <button
             className="button primary"
-            disabled={mp4Busy}
+            disabled={mp4Busy || exporting}
             onClick={() => void generateAndDownloadMp4()}
             title="Vygeneruje MP4 smyčku v prohlížeči a stáhne ji do PC. Nahrajete ji do TV."
             type="button"
@@ -784,6 +830,7 @@ export function PrezentaceStudio({
             )}
             {mp4Busy ? mp4Progress ?? "Generuji…" : "Stáhnout MP4"}
           </button>
+          )}
           <button className="button" disabled={saveDisabled} onClick={() => void saveLongTerm()} type="button">
             {saving ? (
               <Loader2 aria-hidden="true" className="spin" size={19} />
@@ -1070,9 +1117,9 @@ export function PrezentaceStudio({
       </div>
 
       <div aria-hidden="true" className="manual-export-root">
-        {renderModel.deck.slides.map((slide) => (
+        {exportModel.deck.slides.map((slide) => (
           <div data-manual-export-slide key={slide.id}>
-            <TvComposition activeSlideId={slide.id} deck={renderModel.deck} menu={renderModel.menu} />
+            <TvComposition activeSlideId={slide.id} deck={exportModel.deck} menu={exportModel.menu} />
           </div>
         ))}
       </div>
@@ -1247,6 +1294,16 @@ function collectAssetIds(document: ManualPresentationDocument) {
       )
     )
   ];
+}
+
+async function loadPhotoUrl(assetId: string): Promise<string | null> {
+  const response = await fetch(`/api/dish-photos?assetId=${encodeURIComponent(assetId)}`, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(20_000)
+  });
+  if (!response.ok) return null;
+  const body = await response.json() as { photos?: Array<{ signedUrl?: string | null }> };
+  return body?.photos?.[0]?.signedUrl ?? null;
 }
 
 async function documentFontsReady() {
